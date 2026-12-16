@@ -28,12 +28,26 @@ pub struct Transport(Arc<TransportInner>);
 #[derive(Debug)]
 struct TransportInner {
     endpoints: ClientEndpoints,
-    conns: RwLock<HashMap<SocketAddr, Arc<Mutex<Option<Connection>>>>>,
+    conns: RwLock<HashMap<SocketAddr, Arc<Peer>>>,
     rtt_tx: mpsc::Sender<(SocketAddr, Duration)>,
     path_snapshots: StdMutex<HashMap<SocketAddr, PathSnapshot>>,
     /// Last `path.latest_rtt` pushed per peer by [`Transport::sample_rtts`],
     /// used to skip re-pushing a measurement that has not moved.
     rtt_marks: StdMutex<HashMap<SocketAddr, Duration>>,
+}
+
+#[derive(Debug, Default)]
+struct Peer {
+    // Serialize handshakes separately so metrics can still sample a live
+    // connection while another task is using it.
+    connecting: Mutex<()>,
+    connection: parking_lot::RwLock<Option<Connection>>,
+}
+
+impl Peer {
+    fn try_connection(&self) -> Option<Connection> {
+        self.connection.try_read()?.clone()
+    }
 }
 
 #[derive(Debug)]
@@ -337,15 +351,9 @@ impl Transport {
             .expect("rtt marks lock should not be poisoned");
         marks.retain(|addr, _| conns.contains_key(addr));
 
-        for (addr, conn_lock) in conns {
-            // connect() holds this across the handshake, and a peer that is
-            // reconnecting has an RTT belonging to a connection already on its
-            // way out. Skip it rather than stall the sweep.
+        for (addr, peer) in conns {
             let rtt = {
-                let Ok(lock) = conn_lock.try_lock() else {
-                    continue;
-                };
-                let Some(conn) = lock.as_ref() else {
+                let Some(conn) = peer.try_connection() else {
                     continue;
                 };
 
@@ -386,11 +394,11 @@ impl Transport {
     }
 
     // this shouldn't block for long...
-    async fn get_lock(&self, addr: SocketAddr) -> Arc<Mutex<Option<Connection>>> {
+    async fn get_peer(&self, addr: SocketAddr) -> Arc<Peer> {
         {
             let r = self.0.conns.read().await;
-            if let Some(lock) = r.get(&addr) {
-                return lock.clone();
+            if let Some(peer) = r.get(&addr) {
+                return peer.clone();
             }
         }
 
@@ -404,44 +412,41 @@ impl Transport {
         addr: SocketAddr,
         traffic: TrafficClass,
     ) -> Result<Connection, TransportError> {
-        let conn_lock = self.get_lock(addr).await;
-
-        let mut lock = conn_lock.lock().await;
-
-        if let Some(conn) = lock.as_ref() {
-            if test_conn(conn) {
-                return Ok(conn.clone());
-            }
+        let peer = self.get_peer(addr).await;
+        let cached = peer.connection.read().clone();
+        if let Some(conn) = cached.filter(|conn| conn.close_reason().is_none()) {
+            return Ok(conn);
         }
 
-        // clear it, if there was one it didn't pass the test.
-        *lock = None;
+        // Another sender may have connected while we waited.
+        let _connecting = peer.connecting.lock().await;
+        let cached = peer.connection.read().clone();
+        if let Some(conn) = cached.filter(test_conn) {
+            return Ok(conn);
+        }
 
+        let stale = peer.connection.write().take();
+        drop(stale);
         let conn = self
             .measured_connect(addr, addr.ip().to_string(), traffic)
             .await?;
-        *lock = Some(conn.clone());
+        *peer.connection.write() = Some(conn.clone());
         Ok(conn)
     }
 
     pub fn emit_metrics(&self) {
-        let conns = {
-            let read = self.0.conns.blocking_read();
-            read.iter()
-                .filter_map(|(addr, conn)| {
-                    conn.blocking_lock()
-                        .as_ref()
-                        .map(|conn| (*addr, conn.stats()))
-                })
-                .collect::<Vec<_>>()
-        };
-
-        gauge!("corro.transport.connections").set(conns.len() as f64);
-
+        // Snapshot handles only. Never hold the map lock while inspecting a peer.
+        let peers = self.0.conns.blocking_read().clone();
+        let mut active = Vec::new();
         // make aggregate stats for all connections... so as to not overload a metrics server
-        let stats = conns
-            .iter()
+        let stats = peers
+            .into_iter()
+            .filter_map(|(addr, peer)| {
+                let conn = peer.try_connection()?;
+                Some((addr, conn.stats()))
+            })
             .fold(ConnectionStats::default(), |mut acc, (addr, stats)| {
+                active.push(addr);
                 let current = PathSnapshot {
                     cwnd: stats.path.cwnd,
                     congestion_events: stats.path.congestion_events,
@@ -452,7 +457,7 @@ impl Transport {
                     .path_snapshots
                     .lock()
                     .expect("path snapshots lock should not be poisoned");
-                if let Some(previous) = snapshots.get(addr).copied() {
+                if let Some(previous) = snapshots.insert(addr, current) {
                     let cwnd_delta = current.cwnd.saturating_sub(previous.cwnd);
                     let congestion_events_delta = current
                         .congestion_events
@@ -474,7 +479,6 @@ impl Transport {
                         );
                     }
                 }
-                snapshots.insert(*addr, current);
 
                 acc.path.lost_packets += stats.path.lost_packets;
                 acc.path.lost_bytes += stats.path.lost_bytes;
@@ -544,8 +548,9 @@ impl Transport {
                 .path_snapshots
                 .lock()
                 .expect("path snapshots lock should not be poisoned");
-            snapshots.retain(|addr, _| conns.iter().any(|(active_addr, _)| active_addr == addr));
+            snapshots.retain(|addr, _| active.contains(addr));
         }
+        gauge!("corro.transport.connections").set(active.len() as f64);
         gauge!("corro.transport.path.lost_packets").set(stats.path.lost_packets as f64);
         gauge!("corro.transport.path.lost_bytes").set(stats.path.lost_bytes as f64);
         gauge!("corro.transport.path.sent_packets").set(stats.path.sent_packets as f64);
