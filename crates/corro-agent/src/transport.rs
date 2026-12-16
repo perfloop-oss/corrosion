@@ -720,12 +720,93 @@ mod tests {
     use super::*;
     use corro_tests::test_config;
 
-    #[tokio::test]
-    async fn emit_metrics_skips_pending_handshake() -> eyre::Result<()> {
+    async fn transport_and_server() -> eyre::Result<(Transport, Endpoint)> {
         let (_tmpdir, conf) = test_config(|c| c.build())?;
         let (tx, _rx) = mpsc::channel(1);
         let transport = Transport::new(&conf.gossip, tx).await?;
         let server = Endpoint::server(quinn_plaintext::server_config(), "127.0.0.1:0".parse()?)?;
+        Ok((transport, server))
+    }
+
+    #[tokio::test]
+    async fn emit_metrics_samples_readers_and_prunes_skipped_peers() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
+        let addr = server.local_addr()?;
+        let (sent, _conn) = tokio::join!(
+            transport.send_datagram(addr, Bytes::from_static(b"ping")),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        sent?;
+        let peer = transport.get_peer(addr).await;
+        tokio::task::spawn_blocking(move || {
+            let snapshots = &transport.0.path_snapshots;
+            let sampled = || snapshots.lock().unwrap().contains_key(&addr);
+            {
+                let _reader = peer.connection.read();
+                transport.emit_metrics();
+                assert!(sampled());
+            }
+            {
+                let _writer = peer.connection.write();
+                transport.emit_metrics();
+                assert!(!sampled());
+            }
+            transport.emit_metrics();
+            assert!(sampled());
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_sends_share_one_handshake() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
+        let addr = server.local_addr()?;
+        let endpoints = transport.endpoints_for(addr)?;
+        let handshakes = || {
+            endpoints
+                .iter()
+                .map(|ep| ep.stats().outgoing_handshakes)
+                .sum::<u64>()
+        };
+
+        // Both senders must see a cold cache before the server accepts.
+        let first = transport.send_datagram(addr, Bytes::from_static(b"first"));
+        let second = transport.send_datagram(addr, Bytes::from_static(b"second"));
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(handshakes(), 1);
+
+        let (sent, conn) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first, async {
+                server.accept().await.unwrap().await.unwrap()
+            })
+        })
+        .await?;
+        sent?;
+        let sent = tokio::time::timeout(Duration::from_secs(1), second).await;
+        assert_eq!(handshakes(), 1);
+        sent??;
+
+        let mut received = tokio::time::timeout(Duration::from_secs(1), async {
+            [
+                conn.read_datagram().await.unwrap(),
+                conn.read_datagram().await.unwrap(),
+            ]
+        })
+        .await?;
+        received.sort();
+        assert_eq!(
+            received,
+            [Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emit_metrics_skips_pending_handshake() -> eyre::Result<()> {
+        let (transport, server) = transport_and_server().await?;
         let addr = server.local_addr()?;
         let (sent, _conn) = tokio::join!(
             transport.send_datagram(addr, Bytes::from_static(b"ping")),
