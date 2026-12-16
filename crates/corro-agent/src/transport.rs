@@ -709,3 +709,38 @@ fn test_conn(conn: &Connection) -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corro_tests::test_config;
+
+    #[tokio::test]
+    async fn emit_metrics_skips_pending_handshake() -> eyre::Result<()> {
+        let (_tmpdir, conf) = test_config(|c| c.build())?;
+        let (tx, _rx) = mpsc::channel(1);
+        let transport = Transport::new(&conf.gossip, tx).await?;
+        let server = Endpoint::server(quinn_plaintext::server_config(), "127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let (sent, _conn) = tokio::join!(
+            transport.send_datagram(addr, Bytes::from_static(b"ping")),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+
+        sent?;
+
+        // Keep a handshake pending against a socket that never responds.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let send = transport.send_datagram(silent.local_addr()?, Bytes::from_static(b"ping"));
+        tokio::pin!(send);
+        assert!(futures::poll!(send).is_pending());
+
+        let metrics = transport.clone();
+        let sweep = tokio::task::spawn_blocking(move || metrics.emit_metrics());
+        tokio::time::timeout(Duration::from_millis(500), sweep).await??;
+        let snapshots = transport.0.path_snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert!(snapshots.contains_key(&addr));
+        Ok(())
+    }
+}
